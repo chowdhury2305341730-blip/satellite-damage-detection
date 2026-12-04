@@ -1,41 +1,45 @@
-# Satellite Damage Detection
+# Satellite Damage Detection (Automatic Building Detection)
 
-An interactive Streamlit web application for building-level natural disaster damage assessment from paired pre-disaster and post-disaster satellite imagery.
+An interactive Streamlit web application for **fully automatic building detection and post-disaster damage classification** using only two satellite images: a pre-disaster image and a post-disaster image. No JSON, GeoJSON, or manual polygon upload is required.
 
-## Screenshots
+## Live Application
+- **Streamlit Community Cloud:** https://satellite-damage-detection.streamlit.app/
+- **External Model Repository (Hugging Face Hub):** https://huggingface.co/Laboni36/satellite-damage-detection-models
 
-### Homepage & Model Selection
-![Homepage](docs/screenshots/homepage.png)
+## How It Works
 
-### Prediction Results Dashboard
-![Results Dashboard](docs/screenshots/results_dashboard.png)
+1. **Upload Two Images**: Provide a pre-disaster RGB image and a post-disaster RGB image (`PNG`, `JPG`, `JPEG`, `TIF`, `TIFF`).
+2. **Spatial Validation & Image Alignment**: Validates image dimensions and orientation, then aligns the post-disaster image onto the pre-disaster coordinate frame using OpenCV **ORB/SIFT + RANSAC** (`estimateAffinePartial2D`) and structural correlation checks. Incompatible or unrelated image pairs are rejected safely.
+3. **Automatic Building Footprint Detection**: Runs a pretrained **UNet++ (EfficientNet-B4)** segmentation model trained on the WHU Building Dataset ([giswqs/whu-building-unetplusplus-efficientnet-b4](https://huggingface.co/giswqs/whu-building-unetplusplus-efficientnet-b4), **Apache-2.0**, converted to FP16 ONNX for CPU inference via ONNX Runtime) on the **pre-disaster** image so buildings destroyed after the disaster are still captured.
+4. **Polygon Extraction & 25-Feature Pipeline**: Converts building masks into filtered WKT polygons and computes the exact 25 training features (pre/post RGB channel means & standard deviations, pre/post brightness mean & standard deviation, RGB deltas, and polygon geometry: area, perimeter, bounding-box width/height, aspect ratio, compactness).
+5. **Damage Classification**: Classifies each detected building into `no-damage`, `minor-damage`, `major-damage`, or `destroyed` using either:
+   - **Random Forest** (**76.50% Validation Accuracy**)
+   - **XGBoost** (**66.65% Validation Accuracy · 46.80% Macro F1**)
+6. **Results Dashboard**: Displays metric cards, pre-disaster detected footprints, post-disaster color-coded damage overlay, pre/post aligned comparison, Plotly distribution chart, building-level prediction table, and CSV export.
 
-## Features
+## Demo Mode & Cross-Domain Benchmark
 
-- **Try Demo Mode**: Automatically loads the bundled pre-disaster and post-disaster satellite imagery and building polygon annotations for instant analysis.
-- **Upload Your Own Data**: Upload paired pre-disaster and post-disaster RGB images along with a matching post-disaster annotation JSON (`features.xy` with WKT `POLYGON` geometry). A pre-disaster JSON is not required.
-- **Model Selection**:
-  - **Random Forest** — Higher validation accuracy (**76.50% Validation Accuracy**)
-  - **XGBoost** — Higher validation macro F1 (**66.65% Validation Accuracy · 46.80% Macro F1**)
-- **25-Feature Spatial & Spectral Pipeline**: Reproduces the training feature extraction using PIL polygon masks (pre/post RGB channel means & standard deviations, pre/post brightness mean & standard deviation, RGB deltas, and polygon geometric descriptors: area, perimeter, bounding-box width/height, aspect ratio, compactness). Ground-truth `subtype` labels are never read as inputs.
-- **Results Dashboard**: Displays 5 summary metric cards (Total Buildings, No Damage, Minor Damage, Major Damage, Destroyed), an interactive Plotly distribution chart, a predicted building overlay image, a building-level probability table, and CSV export.
+**Try Demo** runs the full automatic pipeline on the bundled xBD Guatemala Volcano sample without requiring user annotations, and compares the automatically detected pre-disaster footprints against the internal demo JSON (`IoU`, `Precision`, `Recall`, `Dice/F1`, and building-level overlap).
+
+> **Domain Limitation Note:** The pretrained WHU UNet++ detector was trained on **0.3 m/px** aerial imagery, whereas the bundled xBD WorldView-3 satellite pair has **~1.35 m/px** GSD and tree-canopy/edge structures. On the demo sample, visible roofs are detected with high pixel precision (**~98.2%**), while small or canopy-covered buildings have lower recall (**~51.5%** pixel recall, **~0.51** pixel IoU).
 
 ## Project Structure
 
 ```text
 satellite-damage-website/
 ├── .streamlit/
-│   └── config.toml                    # Light theme configuration
-├── app.py                             # Streamlit application & feature pipeline
-├── requirements.txt                   # Python dependencies
-├── README.md                          # Documentation
-├── .gitignore                         # Excludes .pkl models, .venv, secrets, zips
+│   └── config.toml                          # Light theme configuration
+├── app.py                                   # Streamlit app, alignment, ONNX detector & classifier
+├── requirements.txt                         # Python dependencies
+├── README.md                                # Documentation
+├── .gitignore                               # Excludes .pkl, .onnx, .venv, secrets, zips
 ├── docs/
-│   └── screenshots/                   # UI screenshots
-├── models/
-│   └── damage_models.pkl              # ~193 MB trained bundle (git-ignored, hosted externally)
+│   └── screenshots/                         # UI screenshots
+├── models/                                  # Local model cache (git-ignored)
+│   ├── damage_models.pkl                    # ~193 MB RF + XGBoost bundle (hosted on HF)
+│   └── whu_building_unetpp_effnetb4_fp16.onnx  # ~38.4 MB FP16 ONNX detector (hosted on HF)
 └── satellite_website_assets/
-    ├── metadata.json                  # Feature column order & class mapping
+    ├── metadata.json                        # Feature column order & class mapping
     └── demo_data/
         ├── pre_disaster.png
         ├── post_disaster.png
@@ -46,7 +50,7 @@ satellite-damage-website/
 ## Installation & Local Usage
 
 ```bash
-git clone https://github.com/<your-username>/satellite-damage-detection.git
+git clone https://github.com/chowdhury2305341730-blip/satellite-damage-detection.git
 cd satellite-damage-detection
 
 python -m venv .venv
@@ -59,26 +63,18 @@ pip install -r requirements.txt
 streamlit run app.py
 ```
 
-### Custom Upload Format
-When using **Upload Your Own Data**, provide:
-1. Pre-disaster satellite image (`PNG`, `JPG`, `JPEG`, `TIF`, `TIFF`)
-2. Post-disaster satellite image with identical pixel dimensions
-3. Post-disaster annotation JSON containing building polygons in xBD-style `features.xy` format with `properties.feature_type == "building"` and WKT `POLYGON ((...))` coordinates aligned to the images.
+## External Model Hosting & Secrets
 
-## External Model Hosting (`MODEL_URL`)
+Large model files (`*.pkl` and `*.onnx`) are excluded in `.gitignore` and hosted externally on **Hugging Face Hub** (`Laboni36/satellite-damage-detection-models`).
 
-`models/damage_models.pkl` (~193 MB) exceeds GitHub's 100 MB per-file limit, so `models/*.pkl` is excluded in `.gitignore` and hosted externally (e.g., on **Hugging Face Hub**, which supports up to 50 GB per file on free repositories).
+Configure via **Streamlit Secrets** (`.streamlit/secrets.toml` or Streamlit Community Cloud Secrets) or environment variables:
 
-When `models/damage_models.pkl` is missing locally, `app.py` automatically downloads it on startup from `MODEL_URL` configured via:
-- **Streamlit Secrets** (`.streamlit/secrets.toml` or Streamlit Community Cloud Secrets):
-  ```toml
-  MODEL_URL = "https://huggingface.co/Laboni36/satellite-damage-detection-models/resolve/main/damage_models.pkl"
-  ```
-- **Or Environment Variable**:
-  ```bash
-  export MODEL_URL="https://huggingface.co/Laboni36/satellite-damage-detection-models/resolve/main/damage_models.pkl"
-  ```
+```toml
+MODEL_URL = "https://huggingface.co/Laboni36/satellite-damage-detection-models/resolve/main/damage_models.pkl"
+BUILDING_MODEL_URL = "https://huggingface.co/Laboni36/satellite-damage-detection-models/resolve/main/whu_building_unetpp_effnetb4_fp16.onnx"
+```
 
-## Dataset Attribution & Licensing
+## Licensing & Attribution
 
-The bundled demo pair (`guatemala-volcano_00000000_pre_disaster.png` and `post_disaster.png`) originates from the **xBD (xView2) Building Damage Assessment Dataset** using optical satellite imagery from the **Maxar / DigitalGlobe Open Data Program** (June 2018 Guatemala Fuego Volcano Eruption). xBD / xView2 benchmark distributions are provided for non-commercial academic and research use under **CC BY-NC-SA 4.0** terms.
+- **Building Segmentation Model:** Derived from [giswqs/whu-building-unetplusplus-efficientnet-b4](https://huggingface.co/giswqs/whu-building-unetplusplus-efficientnet-b4), licensed under the **Apache License 2.0**.
+- **Demo Satellite Imagery:** Bundled `guatemala-volcano` sample originates from the **xBD (xView2) Dataset** using **Maxar / DigitalGlobe Open Data Program** imagery (non-commercial academic/research use under **CC BY-NC-SA 4.0**).

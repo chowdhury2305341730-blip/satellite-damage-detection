@@ -14,10 +14,12 @@ env/
 .env
 .streamlit/secrets.toml
 
-# Large model packages (~193 MB) - host externally rather than committing to Git
+# Large model packages (~193 MB .pkl, ~38 MB .onnx) - host externally rather than committing to Git
 models/*.pkl
+models/*.onnx
 models/*.tmp
 *.pkl
+*.onnx
 
 # Local starter archives & unpacked starter copy
 *.zip
