@@ -1,0 +1,28 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment & Streamlit secrets
+.env
+.streamlit/secrets.toml
+
+# Large model packages (~193 MB) - host externally rather than committing to Git
+models/*.pkl
+models/*.tmp
+*.pkl
+
+# Local starter archives & unpacked starter copy
+*.zip
+satellite_damage_streamlit_starter/
+
+# OS files
+.DS_Store
+Thumbs.db

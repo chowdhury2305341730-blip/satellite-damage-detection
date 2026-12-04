@@ -1,0 +1,41 @@
+{
+    "feature_columns": [
+        "pre_r_mean",
+        "pre_r_std",
+        "pre_g_mean",
+        "pre_g_std",
+        "pre_b_mean",
+        "pre_b_std",
+        "pre_brightness",
+        "pre_brightness_std",
+        "post_r_mean",
+        "post_r_std",
+        "post_g_mean",
+        "post_g_std",
+        "post_b_mean",
+        "post_b_std",
+        "post_brightness",
+        "post_brightness_std",
+        "delta_r",
+        "delta_g",
+        "delta_b",
+        "polygon_area",
+        "perimeter",
+        "bbox_width",
+        "bbox_height",
+        "aspect_ratio",
+        "compactness"
+    ],
+    "class_names": [
+        "no-damage",
+        "minor-damage",
+        "major-damage",
+        "destroyed"
+    ],
+    "label_to_id": {
+        "no-damage": 0,
+        "minor-damage": 1,
+        "major-damage": 2,
+        "destroyed": 3
+    }
+}
