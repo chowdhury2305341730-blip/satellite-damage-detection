@@ -3,7 +3,7 @@ import os
 import re
 import urllib.request
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import cv2
 import joblib
@@ -13,7 +13,9 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 import xgboost
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, UnidentifiedImageError
+
+Image.MAX_IMAGE_PIXELS = 45_000_000
 
 # ---------------------------------------------------------------------------
 # Page configuration
@@ -78,6 +80,7 @@ WKT_NUMBER_PAIR = re.compile(
 
 DETECTION_THRESHOLD = 0.25
 MIN_POLYGON_AREA_PX = 40.0
+MAX_WORKING_SIDE = 2048
 
 
 # ---------------------------------------------------------------------------
@@ -323,27 +326,6 @@ def _is_skipped_path(path: Path) -> bool:
     return any(part in SKIP_SEARCH_DIRS for part in path.parts)
 
 
-def find_demo_dir() -> Optional[Path]:
-    required_files = ("pre_disaster.png", "post_disaster.png")
-    candidates = [
-        BASE_DIR / "satellite_website_assets" / "demo_data",
-        BASE_DIR / "satellite_website_assets" / "demodata",
-        BASE_DIR / "satalite website asset" / "demodata",
-        BASE_DIR / "satalite website asset" / "demo_data",
-        BASE_DIR / "assets" / "demo_data",
-    ]
-    for folder in candidates:
-        if folder.is_dir() and all((folder / name).is_file() for name in required_files):
-            return folder
-    for img_path in BASE_DIR.rglob("post_disaster.png"):
-        if _is_skipped_path(img_path):
-            continue
-        folder = img_path.parent
-        if all((folder / name).is_file() for name in required_files):
-            return folder
-    return None
-
-
 def find_metadata_path() -> Optional[Path]:
     candidates = [
         BASE_DIR / "satellite_website_assets" / "metadata.json",
@@ -474,14 +456,43 @@ def load_building_detector_session(onnx_path_str: str) -> ort.InferenceSession:
 # ---------------------------------------------------------------------------
 # Image loading, spatial validation & ORB/SIFT+RANSAC alignment
 # ---------------------------------------------------------------------------
-def load_rgb_image(source: Any) -> np.ndarray:
+def load_rgb_image(source: Any) -> Tuple[np.ndarray, Optional[str]]:
+    """Decode an uploaded image into RGB numpy array, safely downscaling oversized inputs."""
     if hasattr(source, "seek"):
         source.seek(0)
-    image = Image.open(source).convert("RGB")
-    array = np.asarray(image)
+    try:
+        with Image.open(source) as raw_img:
+            raw_img.load()
+            rgb_img = raw_img.convert("RGB")
+    except Image.DecompressionBombError as exc:
+        raise ValueError(
+            "Uploaded image exceeds the maximum supported resolution (45 megapixels). "
+            "Please crop or export a smaller tile."
+        ) from exc
+    except (UnidentifiedImageError, OSError) as exc:
+        raise ValueError(
+            "Uploaded file could not be read as a valid image (supported: PNG, JPG, JPEG, TIF, TIFF)."
+        ) from exc
+
+    orig_w, orig_h = rgb_img.size
+    if orig_w < 128 or orig_h < 128:
+        raise ValueError(
+            f"Image resolution ({orig_w}×{orig_h} px) is too small. Upload images at least 128×128 px."
+        )
+
+    resize_note = None
+    max_side = max(orig_w, orig_h)
+    if max_side > MAX_WORKING_SIDE:
+        scale = MAX_WORKING_SIDE / float(max_side)
+        new_w = max(128, int(round(orig_w * scale)))
+        new_h = max(128, int(round(orig_h * scale)))
+        rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+        resize_note = f"Downscaled from {orig_w}×{orig_h} px to {new_w}×{new_h} px for safe CPU processing."
+
+    array = np.asarray(rgb_img)
     if array.ndim != 3 or array.shape[2] != 3 or array.size == 0:
-        raise ValueError("Uploaded file could not be decoded as a valid RGB image.")
-    return array
+        raise ValueError("Uploaded file could not be decoded as a valid 3-channel RGB image.")
+    return array, resize_note
 
 
 def _structural_corr(a_rgb: np.ndarray, b_rgb: np.ndarray) -> Tuple[float, float]:
@@ -772,71 +783,6 @@ def detect_building_polygons(
     return annotation, prob_map, filtered_mask > 0, filtered_out
 
 
-def evaluate_detection_against_demo(
-    pred_mask: np.ndarray,
-    demo_json: Dict[str, Any],
-) -> Dict[str, Any]:
-    """Compare automatic pre-disaster detections against internal demo JSON polygons."""
-    h, w = pred_mask.shape[:2]
-    gt_mask_img = Image.new("L", (w, h), 0)
-    gt_draw = ImageDraw.Draw(gt_mask_img)
-
-    gt_building_masks: List[np.ndarray] = []
-    for item in demo_json.get("features", {}).get("xy", []):
-        if not isinstance(item, dict):
-            continue
-        if item.get("properties", {}).get("feature_type") != "building":
-            continue
-        pairs = WKT_NUMBER_PAIR.findall(item.get("wkt", ""))
-        if len(pairs) < 4:
-            continue
-        pts = [(int(round(float(x))), int(round(float(y)))) for x, y in pairs]
-        gt_draw.polygon(pts, fill=1)
-        single = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(single).polygon(pts, fill=1)
-        gt_building_masks.append(np.asarray(single) > 0)
-
-    gt_mask = np.asarray(gt_mask_img) > 0
-    inter = int(np.logical_and(pred_mask, gt_mask).sum())
-    union = int(np.logical_or(pred_mask, gt_mask).sum())
-    pred_px = int(pred_mask.sum())
-    gt_px = int(gt_mask.sum())
-
-    iou = inter / union if union > 0 else 0.0
-    precision = inter / pred_px if pred_px > 0 else 0.0
-    recall = inter / gt_px if gt_px > 0 else 0.0
-    dice = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
-
-    # Building-level matching (count GT buildings with >=25% overlap with detected mask)
-    matched_gt = sum(
-        1 for gm in gt_building_masks if (gm & pred_mask).sum() / max(gm.sum(), 1) >= 0.25
-    )
-
-    num_labels, comp_labels = cv2.connectedComponents(pred_mask.astype(np.uint8))
-    matched_pred = 0
-    for lbl in range(1, num_labels):
-        cm = comp_labels == lbl
-        if (cm & gt_mask).sum() / max(cm.sum(), 1) >= 0.25:
-            matched_pred += 1
-
-    bldg_prec = matched_pred / max(num_labels - 1, 1) if num_labels > 1 else 0.0
-    bldg_rec = matched_gt / max(len(gt_building_masks), 1) if gt_building_masks else 0.0
-
-    return {
-        "pixel_iou": round(iou, 4),
-        "pixel_precision": round(precision, 4),
-        "pixel_recall": round(recall, 4),
-        "pixel_dice": round(dice, 4),
-        "gt_buildings": len(gt_building_masks),
-        "detected_buildings": max(num_labels - 1, 0),
-        "matched_gt_buildings": matched_gt,
-        "matched_pred_buildings": matched_pred,
-        "building_precision": round(bldg_prec, 4),
-        "building_recall": round(bldg_rec, 4),
-        "gt_mask": gt_mask,
-    }
-
-
 # ---------------------------------------------------------------------------
 # Exact 25-feature extraction & damage classification (preserved from training)
 # ---------------------------------------------------------------------------
@@ -1001,20 +947,20 @@ def run_automatic_pipeline(
     pre_rgb: np.ndarray,
     post_rgb: np.ndarray,
     model_choice: str,
-    demo_gt_json: Optional[Dict[str, Any]] = None,
+    status_cb: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Full pipeline: align images -> detect buildings -> extract 25 features -> classify damage."""
+    def _notify(msg: str) -> None:
+        if status_cb is not None:
+            status_cb(msg)
+
+    _notify("Step 1/4 · Validating spatial correspondence and aligning imagery...")
     aligned_post, align_info = validate_and_align_images(pre_rgb, post_rgb)
 
+    _notify("Step 2/4 · Loading WHU UNet++ ONNX model and detecting pre-disaster building footprints...")
     detector_sess = load_building_detector_session(str(DEFAULT_BUILDING_MODEL_PATH))
-    auto_annotation, prob_map, pred_mask, filtered_out = detect_building_polygons(
+    auto_annotation, _prob_map, _pred_mask, filtered_out = detect_building_polygons(
         pre_rgb, detector_sess
-    )
-
-    demo_eval = (
-        evaluate_detection_against_demo(pred_mask, demo_gt_json)
-        if demo_gt_json is not None
-        else None
     )
 
     xy_count = len(auto_annotation["features"]["xy"])
@@ -1026,6 +972,7 @@ def run_automatic_pipeline(
             "may yield zero detections."
         )
 
+    _notify(f"Step 3/4 · Extracting 25 spectral & geometric features for {xy_count} detected building(s)...")
     damage_bundle = load_damage_bundle(str(DEFAULT_DAMAGE_MODEL_PATH))
     feature_columns = list(damage_bundle["feature_columns"])
     class_names = list(damage_bundle["class_names"])
@@ -1035,6 +982,7 @@ def run_automatic_pipeline(
         pre_rgb, aligned_post, auto_annotation, feature_columns
     )
 
+    _notify(f"Step 4/4 · Running {model_choice} damage classification...")
     model = damage_bundle[MODEL_INFO[model_choice]["bundle_key"]]
     expected_n = getattr(model, "n_features_in_", len(feature_columns))
     if model_matrix.shape[1] != expected_n:
@@ -1066,7 +1014,6 @@ def run_automatic_pipeline(
         "align_info": align_info,
         "filtered_out": filtered_out,
         "skipped": skipped,
-        "demo_eval": demo_eval,
         "model_name": model_choice,
     }
 
@@ -1095,7 +1042,7 @@ def build_distribution_chart(results: pd.DataFrame) -> go.Figure:
         ]
     )
     fig.update_layout(
-        margin=dict(l=56, r=16, t=28, b=24),
+        margin=dict(l=56, r=16, t=28, b=36),
         height=340,
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#F8FAFC",
@@ -1108,7 +1055,13 @@ def build_distribution_chart(results: pd.DataFrame) -> go.Figure:
             dtick=1 if max(values) <= 10 else None,
             range=[0, max(values) * 1.24 + 0.5],
         ),
-        xaxis=dict(title="", showgrid=False, tickfont=dict(color="#0F2942", size=12)),
+        xaxis=dict(
+            title="",
+            showgrid=False,
+            tickangle=0,
+            automargin=True,
+            tickfont=dict(color="#0F2942", size=11),
+        ),
         font=dict(family="Inter, sans-serif", color="#0F2942", size=12),
     )
     return fig
@@ -1238,142 +1191,92 @@ with col_xgb:
 
 st.markdown("<div style='height:0.65rem;'></div>", unsafe_allow_html=True)
 
-# 2. Input Source
+# 2. Upload Satellite Images (Two-Image Workflow Only)
 st.markdown(
     """
     <div class="ui-card">
-      <div class="section-heading">2. Choose Input Source</div>
-      <p class="section-sub">Try the included disaster sample or upload any aligned pre-disaster and post-disaster satellite image pair (no JSON required).</p>
+      <div class="section-heading">2. Upload Satellite Images</div>
+      <p class="section-sub">Upload your paired pre-disaster and post-disaster satellite images covering the same area. No JSON or manual annotations required.</p>
     </div>
     """,
     unsafe_allow_html=True,
 )
 
-tab_demo, tab_upload = st.tabs(["A. Try Demo", "B. Upload Your Own Images"])
+st.info(
+    "**How it works:** Upload only your **pre-disaster** and **post-disaster** satellite images "
+    "(`PNG`, `JPG`, `JPEG`, `TIF`, `TIFF`). The system aligns both images, detects building footprints "
+    "automatically using the pretrained WHU UNet++ model (trained on 0.3 m/px aerial imagery), extracts "
+    "25 spectral and geometric features, and predicts damage severity. Very coarse satellite resolution "
+    "or heavy cloud/canopy cover may reduce building detection recall.",
+    icon="ℹ️",
+)
 
-# ---------------------------------------------------------------------------
-# Tab A: Try Demo (uses internal demo JSON only for detector evaluation)
-# ---------------------------------------------------------------------------
-with tab_demo:
-    demo_dir = find_demo_dir()
-    if demo_dir is None:
-        st.error("Demo sample images (`pre_disaster.png`, `post_disaster.png`) were not found.")
-    else:
-        try:
-            demo_pre_img = load_rgb_image(demo_dir / "pre_disaster.png")
-            demo_post_img = load_rgb_image(demo_dir / "post_disaster.png")
-
-            demo_gt_json = None
-            for json_name in ("pre_disaster.json", "post_disaster.json"):
-                candidate_json = demo_dir / json_name
-                if candidate_json.is_file():
-                    with open(candidate_json, "r", encoding="utf-8") as jf:
-                        demo_gt_json = json.load(jf)
-                    break
-
-            st.success(
-                f"Demo satellite pair ready ({demo_pre_img.shape[1]}×{demo_pre_img.shape[0]} px). "
-                "Building footprints will be detected automatically from the pre-disaster image; "
-                "internal demo annotations are used only to report detection IoU, precision, and recall."
-            )
-
-            p1, p2 = st.columns(2, gap="medium")
-            with p1:
-                st.image(demo_pre_img, caption="Pre-Disaster Satellite Image (Demo)", width="stretch")
-            with p2:
-                st.image(demo_post_img, caption="Post-Disaster Satellite Image (Demo)", width="stretch")
-
-            if st.button("Analyze Damage", type="primary", width="stretch", key="btn_analyze_demo"):
-                try:
-                    with st.spinner(
-                        "Validating alignment, detecting buildings automatically, and classifying damage..."
-                    ):
-                        output = run_automatic_pipeline(
-                            demo_pre_img,
-                            demo_post_img,
-                            model_choice,
-                            demo_gt_json=demo_gt_json,
-                        )
-                        output["mode_label"] = "Demo Dataset (Auto-Detected)"
-                        st.session_state["analysis_output"] = output
-                except Exception as exc:
-                    st.error(f"Analysis failed: {exc}")
-        except Exception as exc:
-            st.error(f"Could not load demo images: {exc}")
-
-# ---------------------------------------------------------------------------
-# Tab B: Upload Your Own Two Images (No JSON!)
-# ---------------------------------------------------------------------------
-with tab_upload:
-    st.info(
-        "**Two-Image Workflow:** Upload only your **pre-disaster** and **post-disaster** satellite images. "
-        "No JSON, GeoJSON, or manual building polygons are needed. Note: the pretrained building detector "
-        "was trained on 0.3 m/px WHU aerial imagery, so very coarse satellite resolution or heavy cloud/tree "
-        "cover may reduce detection recall.",
-        icon="ℹ️",
+u1, u2 = st.columns(2, gap="medium")
+with u1:
+    up_pre = st.file_uploader(
+        "1. Pre-disaster satellite image",
+        type=["png", "jpg", "jpeg", "tif", "tiff"],
+        key="upload_pre_image",
+    )
+with u2:
+    up_post = st.file_uploader(
+        "2. Post-disaster satellite image",
+        type=["png", "jpg", "jpeg", "tif", "tiff"],
+        key="upload_post_image",
     )
 
-    u1, u2 = st.columns(2, gap="medium")
-    with u1:
-        up_pre = st.file_uploader(
-            "1. Pre-disaster satellite image",
-            type=["png", "jpg", "jpeg", "tif", "tiff"],
-            key="upload_pre_image",
-        )
-    with u2:
-        up_post = st.file_uploader(
-            "2. Post-disaster satellite image",
-            type=["png", "jpg", "jpeg", "tif", "tiff"],
-            key="upload_post_image",
-        )
+upload_ready = False
+up_pre_img: Optional[np.ndarray] = None
+up_post_img: Optional[np.ndarray] = None
 
-    upload_ready = False
-    up_pre_img = None
-    up_post_img = None
+if up_pre is not None and up_post is not None:
+    try:
+        up_pre_img, pre_note = load_rgb_image(up_pre)
+        up_post_img, post_note = load_rgb_image(up_post)
 
-    if up_pre is not None and up_post is not None:
-        try:
-            up_pre_img = load_rgb_image(up_pre)
-            up_post_img = load_rgb_image(up_post)
+        vp1, vp2 = st.columns(2, gap="medium")
+        with vp1:
+            st.image(
+                up_pre_img,
+                caption=f"Pre-Disaster ({up_pre_img.shape[1]}×{up_pre_img.shape[0]} px)",
+                width="stretch",
+            )
+            if pre_note:
+                st.caption(pre_note)
+        with vp2:
+            st.image(
+                up_post_img,
+                caption=f"Post-Disaster ({up_post_img.shape[1]}×{up_post_img.shape[0]} px)",
+                width="stretch",
+            )
+            if post_note:
+                st.caption(post_note)
 
-            vp1, vp2 = st.columns(2, gap="medium")
-            with vp1:
-                st.image(
-                    up_pre_img,
-                    caption=f"Pre-Disaster ({up_pre_img.shape[1]}×{up_pre_img.shape[0]} px)",
-                    width="stretch",
-                )
-            with vp2:
-                st.image(
-                    up_post_img,
-                    caption=f"Post-Disaster ({up_post_img.shape[1]}×{up_post_img.shape[0]} px)",
-                    width="stretch",
-                )
-            upload_ready = True
-        except Exception as exc:
-            st.error(f"Could not decode uploaded images: {exc}")
+        upload_ready = True
+    except Exception as exc:
+        st.error(f"Uploaded image validation failed: {exc}")
+elif up_pre is not None or up_post is not None:
+    st.caption("Upload both the pre-disaster and post-disaster images to enable damage analysis.")
 
-    if st.button(
-        "Analyze Damage",
-        type="primary",
-        width="stretch",
-        disabled=not upload_ready,
-        key="btn_analyze_upload",
-    ):
-        try:
-            with st.spinner(
-                "Validating alignment, detecting buildings automatically, and classifying damage..."
-            ):
-                output = run_automatic_pipeline(
-                    up_pre_img,
-                    up_post_img,
-                    model_choice,
-                    demo_gt_json=None,
-                )
-                output["mode_label"] = "Custom Upload (Two Images Only)"
-                st.session_state["analysis_output"] = output
-        except Exception as exc:
-            st.error(f"Analysis failed: {exc}")
+if st.button(
+    "Analyze Damage",
+    type="primary",
+    width="stretch",
+    disabled=not upload_ready,
+    key="btn_analyze",
+):
+    try:
+        with st.status("Running automatic building detection and damage classification...", expanded=True) as status:
+            output = run_automatic_pipeline(
+                up_pre_img,
+                up_post_img,
+                model_choice,
+                status_cb=status.write,
+            )
+            status.update(label="Damage analysis complete!", state="complete", expanded=False)
+        st.session_state["analysis_output"] = output
+    except Exception as exc:
+        st.error(f"Analysis could not be completed: {exc}")
 
 
 # ---------------------------------------------------------------------------
@@ -1388,9 +1291,7 @@ if "analysis_output" in st.session_state:
     align_info = out["align_info"]
     filtered_out = out["filtered_out"]
     skipped = out["skipped"]
-    demo_eval = out.get("demo_eval")
     used_model = out["model_name"]
-    mode_label = out["mode_label"]
 
     st.markdown("<div style='height:1.1rem;'></div>", unsafe_allow_html=True)
     align_summary = (
@@ -1403,9 +1304,9 @@ if "analysis_output" in st.session_state:
         <div class="ui-card">
           <div class="section-heading">3. Prediction Results Dashboard</div>
           <p class="section-sub">
-            Source: <b>{mode_label}</b> &nbsp;·&nbsp;
             Model: <b>{used_model}</b> ({MODEL_INFO[used_model]['metrics_text']}) &nbsp;·&nbsp;
-            Alignment: <b>{align_summary}</b>
+            Alignment: <b>{align_summary}</b> &nbsp;·&nbsp;
+            Detected Buildings: <b>{len(results)}</b>
           </p>
         </div>
         """,
@@ -1469,26 +1370,6 @@ if "analysis_output" in st.session_state:
             st.image(pre_img_arr, caption="Pre-Disaster", width="stretch")
         with rc2:
             st.image(post_img_arr, caption="Post-Disaster (Aligned)", width="stretch")
-
-    # Demo benchmark section (only shown when Demo GT is evaluated internally)
-    if demo_eval is not None:
-        with st.expander("Demo Benchmark: Automatic Building Detector vs Ground-Truth Annotations", expanded=True):
-            d1, d2, d3, d4, d5 = st.columns(5, gap="small")
-            d1.metric("Pixel IoU", f"{demo_eval['pixel_iou']:.3f}")
-            d2.metric("Pixel Precision", f"{demo_eval['pixel_precision']*100:.1f}%")
-            d3.metric("Pixel Recall", f"{demo_eval['pixel_recall']*100:.1f}%")
-            d4.metric("Dice / F1", f"{demo_eval['pixel_dice']*100:.1f}%")
-            d5.metric(
-                "Buildings Matched",
-                f"{demo_eval['matched_gt_buildings']}/{demo_eval['gt_buildings']}",
-            )
-            st.caption(
-                "Cross-domain note: The pretrained WHU UNet++ detector (Apache-2.0) was trained on "
-                "0.3 m/px aerial imagery, whereas the xBD Guatemala Volcano demo pair is 1.35 m/px "
-                "WorldView-3 satellite imagery with tree-occluded and edge buildings. Visible roofs "
-                f"are detected with high precision ({demo_eval['pixel_precision']*100:.1f}%), while "
-                "small or canopy-covered structures have lower recall."
-            )
 
     # Building-level prediction table
     st.markdown("##### Building-Level Predictions")
